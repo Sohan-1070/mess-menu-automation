@@ -48,18 +48,33 @@ function handleWsMessage(msg) {
     updateNextTriggerUI(payload.nextTriggers);
     applySettingsToUI(payload.settings);
   } else if (type === 'wa_qr') {
+    state.waStatus = {
+      ...(state.waStatus || {}),
+      status: 'qr_ready',
+      qrDataUrl: payload.qrDataUrl,
+      statusMessage: 'Scan QR code with WhatsApp'
+    };
+    updateStatusPill('qr_ready');
     updateQrCode(payload.qrDataUrl);
   } else if (type === 'wa_status_change') {
+    state.waStatus = {
+      ...(state.waStatus || {}),
+      status: payload.status,
+      statusMessage: payload.statusMessage || state.waStatus?.statusMessage
+    };
     updateStatusPill(payload.status);
     if (payload.status === 'connected') {
       fetchStatus();
+    } else if (payload.status !== 'qr_ready') {
+      updateWhatsAppUI(state.waStatus);
     }
   } else if (type === 'wa_connected') {
-    updateWhatsAppUI({
+    state.waStatus = {
       status: 'connected',
       userInfo: payload.userInfo,
       groupsCount: payload.groups?.length || 0
-    });
+    };
+    updateWhatsAppUI(state.waStatus);
     if (payload.groups) {
       state.groups = payload.groups;
       const modal = document.getElementById('groupModal');
@@ -169,6 +184,11 @@ function updateWhatsAppUI(wa) {
 
   const qrBox = document.getElementById('waQrBox');
   const connectedBox = document.getElementById('waConnectedBox');
+  const loadingText = document.getElementById('qrLoadingText');
+
+  if (loadingText) {
+    loadingText.innerText = wa.statusMessage || 'Generating QR...';
+  }
 
   if (wa.status === 'connected') {
     qrBox.classList.add('hidden');
@@ -185,6 +205,8 @@ function updateWhatsAppUI(wa) {
 
     if (wa.qrDataUrl) {
       updateQrCode(wa.qrDataUrl);
+    } else {
+      updateQrCode(null);
     }
   }
 }
@@ -488,12 +510,18 @@ function updateTodayMealPreviews() {
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const now = new Date();
   const todayDay = days[now.getDay()];
-  const todayMenu = state.menu.weekly[todayDay] || {};
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const isoDate = `${yyyy}-${mm}-${dd}`;
 
-  document.getElementById('todayBreakfastPreview').innerText = todayMenu.breakfast || 'Not set';
-  document.getElementById('todayLunchPreview').innerText = todayMenu.lunch || 'Not set';
-  document.getElementById('todaySnacksPreview').innerText = todayMenu.snacks || 'Not set';
-  document.getElementById('todayDinnerPreview').innerText = todayMenu.dinner || 'Not set';
+  const specialToday = state.menu.specialDates?.[isoDate] || {};
+  const weeklyToday = state.menu.weekly[todayDay] || {};
+
+  document.getElementById('todayBreakfastPreview').innerText = specialToday.breakfast || weeklyToday.breakfast || 'Not set';
+  document.getElementById('todayLunchPreview').innerText = specialToday.lunch || weeklyToday.lunch || 'Not set';
+  document.getElementById('todaySnacksPreview').innerText = specialToday.snacks || weeklyToday.snacks || 'Not set';
+  document.getElementById('todayDinnerPreview').innerText = specialToday.dinner || weeklyToday.dinner || 'Not set';
 }
 
 function updateNextTriggerUI(triggers) {
@@ -515,14 +543,27 @@ function updateNextTriggerUI(triggers) {
   text.innerText = `${next.emoji} ${next.title} in ${hoursStr}${mins}m (${next.time})`;
 }
 
+let statusPollTick = 0;
 function startCountdownTimer() {
+  // Poll every 3 seconds while waiting for QR/login so UI never gets stuck on "Generating QR..."
   setInterval(async () => {
+    statusPollTick++;
+    const isConnected = state.waStatus?.status === 'connected';
+    // When already connected, only refresh every 30s (every 10 ticks)
+    if (isConnected && statusPollTick % 10 !== 0) return;
+
     try {
       const res = await fetch('/api/status');
       const data = await res.json();
+      const prevStatus = state.waStatus?.status;
+      state.waStatus = data.whatsapp;
+      updateWhatsAppUI(data.whatsapp);
       updateNextTriggerUI(data.nextTriggers);
+      if (prevStatus !== 'connected' && data.whatsapp?.status === 'connected') {
+        loadGroups();
+      }
     } catch (e) {}
-  }, 60000); // Check every minute
+  }, 3000);
 }
 
 // --- Menu Table Rendering & Editing ---
@@ -787,7 +828,29 @@ async function sendTestGroupMessage() {
 async function refreshWhatsApp() {
   showToast('Refreshing WhatsApp status & groups...', 'info');
   await fetchStatus();
-  await loadGroups();
+  if (state.waStatus?.status === 'connected') {
+    await loadGroups();
+  }
+}
+
+async function resetWhatsAppQr() {
+  showToast('Requesting a fresh WhatsApp QR code...', 'info');
+  const loadingText = document.getElementById('qrLoadingText');
+  if (loadingText) loadingText.innerText = 'Generating fresh QR code...';
+  updateQrCode(null);
+
+  try {
+    const res = await fetch('/api/whatsapp/reset', { method: 'POST' });
+    const data = await res.json();
+    if (data.success && data.whatsapp) {
+      state.waStatus = data.whatsapp;
+      updateWhatsAppUI(data.whatsapp);
+    } else {
+      showToast('Failed to reset QR: ' + (data.error || 'Unknown error'), 'error');
+    }
+  } catch (err) {
+    showToast('Error resetting QR: ' + err.message, 'error');
+  }
 }
 
 async function disconnectWhatsApp() {

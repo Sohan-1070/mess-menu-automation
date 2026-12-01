@@ -1,4 +1,13 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const baileys = require('@whiskeysockets/baileys');
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  Browsers,
+  makeCacheableSignalKeyStore
+} = baileys;
 const pino = require('pino');
 const QRCode = require('qrcode');
 const path = require('path');
@@ -8,13 +17,16 @@ class WhatsAppService {
   constructor() {
     this.sock = null;
     this.status = 'disconnected'; // 'disconnected' | 'connecting' | 'qr_ready' | 'connected'
+    this.statusMessage = 'Initializing WhatsApp...';
+    this.lastError = null;
     this.qrDataUrl = null;
     this.rawQr = null;
     this.userInfo = null;
     this.groups = [];
     this.eventListeners = [];
     this.authFolder = path.join(__dirname, 'auth_info_baileys');
-    this.isReconnecting = false;
+    this.isInitializing = false;
+    this.reconnectTimer = null;
   }
 
   onEvent(callback) {
@@ -31,30 +43,111 @@ class WhatsAppService {
     });
   }
 
-  async init() {
+  cleanupSocket() {
+    if (this.sock) {
+      try {
+        this.sock.ev.removeAllListeners('connection.update');
+        this.sock.ev.removeAllListeners('creds.update');
+        this.sock.end(undefined);
+      } catch (e) {}
+      this.sock = null;
+    }
+  }
+
+  scheduleReconnect(delayMs = 3000) {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.init();
+    }, delayMs);
+  }
+
+  async resolveWaVersion() {
     try {
+      if (typeof fetchLatestWaWebVersion === 'function') {
+        const res = await fetchLatestWaWebVersion();
+        if (res && Array.isArray(res.version) && res.version.length === 3) {
+          return res.version;
+        }
+      }
+    } catch (e) {}
+
+    try {
+      if (typeof fetchLatestBaileysVersion === 'function') {
+        const res = await fetchLatestBaileysVersion();
+        if (res && Array.isArray(res.version) && res.version.length === 3) {
+          return res.version;
+        }
+      }
+    } catch (e) {}
+
+    return undefined;
+  }
+
+  async init() {
+    if (this.isInitializing) return;
+    this.isInitializing = true;
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    try {
+      this.cleanupSocket();
+
       this.status = 'connecting';
-      this.emitEvent('status_change', { status: this.status });
+      this.statusMessage = 'Connecting to WhatsApp servers...';
+      this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage });
 
       const { state, saveCreds } = await useMultiFileAuthState(this.authFolder);
-      const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307], isLatest: true }));
+      const version = await this.resolveWaVersion();
+      const silentLogger = pino({ level: 'silent' });
 
-      this.sock = makeWASocket({
-        version,
-        logger: pino({ level: 'silent' }),
+      const authConfig = typeof makeCacheableSignalKeyStore === 'function'
+        ? {
+            creds: state.creds,
+            keys: makeCacheableSignalKeyStore(state.keys, silentLogger)
+          }
+        : state;
+
+      const socketConfig = {
+        logger: silentLogger,
         printQRInTerminal: false,
-        auth: state,
-        browser: ['Mess Automation', 'Chrome', '1.0.0'],
-        syncFullHistory: false
-      });
+        auth: authConfig,
+        browser: Browsers && typeof Browsers.ubuntu === 'function'
+          ? Browsers.ubuntu('Chrome')
+          : ['Ubuntu', 'Chrome', '20.0.04'],
+        syncFullHistory: false,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000
+      };
 
-      this.sock.ev.on('creds.update', saveCreds);
+      if (version) {
+        socketConfig.version = version;
+        console.log(`[WhatsApp] Initializing socket with WA v${version.join('.')}`);
+      } else {
+        console.log('[WhatsApp] Initializing socket with bundled WA version');
+      }
 
-      this.sock.ev.on('connection.update', async (update) => {
+      const sock = makeWASocket(socketConfig);
+      this.sock = sock;
+
+      sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('connection.update', async (update) => {
+        // Ignore stale socket events if a newer socket was created
+        if (this.sock !== sock) return;
+
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
           this.status = 'qr_ready';
+          this.statusMessage = 'Scan QR code with WhatsApp';
+          this.lastError = null;
           this.rawQr = qr;
           try {
             this.qrDataUrl = await QRCode.toDataURL(qr);
@@ -62,42 +155,55 @@ class WhatsAppService {
             console.error('Error generating QR DataURL:', err);
           }
           this.emitEvent('qr', { qrDataUrl: this.qrDataUrl, raw: qr });
-          this.emitEvent('status_change', { status: this.status });
+          this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage });
         }
 
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
-          const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-          
-          this.status = 'disconnected';
+          const errMsg = lastDisconnect?.error?.message || '';
+          console.log(`[WhatsApp] Connection closed (code=${statusCode || 'unknown'}): ${errMsg}`);
+
           this.qrDataUrl = null;
           this.rawQr = null;
           this.userInfo = null;
           this.groups = [];
-          this.emitEvent('status_change', { status: this.status, reason: statusCode });
 
-          if (shouldReconnect) {
-            if (!this.isReconnecting) {
-              this.isReconnecting = true;
-              console.log('WhatsApp connection closed, reconnecting in 5s...');
-              setTimeout(() => {
-                this.isReconnecting = false;
-                this.init();
-              }, 5000);
-            }
-          } else {
-            console.log('WhatsApp logged out. Clearing session files...');
+          if (statusCode === DisconnectReason.restartRequired) {
+            this.status = 'connecting';
+            this.statusMessage = 'Completing WhatsApp pairing...';
+            this.lastError = null;
+            this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
+            this.scheduleReconnect(500);
+          } else if (
+            statusCode === DisconnectReason.loggedOut ||
+            statusCode === 401 ||
+            statusCode === 405 ||
+            statusCode === DisconnectReason.badSession
+          ) {
+            console.log(`[WhatsApp] Clearing session files due to code ${statusCode} and requesting fresh QR...`);
             this.clearAuthFiles();
-            setTimeout(() => this.init(), 2000);
+            this.status = 'connecting';
+            this.statusMessage = 'Resetting session, generating fresh QR...';
+            this.lastError = statusCode ? `Session reset (code ${statusCode})` : null;
+            this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
+            this.scheduleReconnect(1500);
+          } else {
+            this.status = 'disconnected';
+            this.statusMessage = 'Refreshing QR code...';
+            this.lastError = statusCode ? `Disconnected (code ${statusCode})` : null;
+            this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
+            this.scheduleReconnect(3000);
           }
         } else if (connection === 'open') {
           this.status = 'connected';
+          this.statusMessage = 'Connected';
+          this.lastError = null;
           this.qrDataUrl = null;
           this.rawQr = null;
 
-          const userJid = this.sock.user?.id || '';
+          const userJid = sock.user?.id || '';
           const phone = userJid.split(':')[0] || userJid.split('@')[0];
-          const name = this.sock.user?.name || phone;
+          const name = sock.user?.name || phone;
 
           this.userInfo = { id: userJid, phone, name };
           console.log(`WhatsApp connected successfully as: ${name} (${phone})`);
@@ -109,13 +215,18 @@ class WhatsAppService {
             userInfo: this.userInfo,
             groups: this.groups
           });
-          this.emitEvent('status_change', { status: this.status });
+          this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage });
         }
       });
     } catch (err) {
       console.error('Failed to initialize WhatsApp socket:', err);
       this.status = 'disconnected';
-      this.emitEvent('status_change', { status: this.status, error: err.message });
+      this.statusMessage = 'Retrying connection...';
+      this.lastError = err.message;
+      this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, error: err.message });
+      this.scheduleReconnect(5000);
+    } finally {
+      this.isInitializing = false;
     }
   }
 
@@ -176,28 +287,51 @@ class WhatsAppService {
     }
   }
 
+  async resetSession() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.cleanupSocket();
+    this.clearAuthFiles();
+    this.status = 'connecting';
+    this.statusMessage = 'Generating fresh QR code...';
+    this.lastError = null;
+    this.userInfo = null;
+    this.qrDataUrl = null;
+    this.rawQr = null;
+    this.groups = [];
+    this.isInitializing = false;
+    this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage });
+    await this.init();
+  }
+
   async disconnect() {
     try {
       if (this.sock) {
         await this.sock.logout().catch(() => {});
-        this.sock.end(new Error('User manual disconnect'));
       }
     } catch (e) {
       console.error('Error during logout:', e);
     } finally {
+      this.cleanupSocket();
       this.clearAuthFiles();
       this.status = 'disconnected';
+      this.statusMessage = 'Logged out. Generating new QR...';
       this.userInfo = null;
       this.qrDataUrl = null;
+      this.rawQr = null;
       this.groups = [];
-      this.emitEvent('status_change', { status: this.status });
-      setTimeout(() => this.init(), 1500);
+      this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage });
+      this.scheduleReconnect(1200);
     }
   }
 
   getStatus() {
     return {
       status: this.status,
+      statusMessage: this.statusMessage,
+      lastError: this.lastError,
       qrDataUrl: this.qrDataUrl,
       userInfo: this.userInfo,
       groupsCount: this.groups.length

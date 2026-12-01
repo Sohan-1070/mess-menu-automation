@@ -262,11 +262,20 @@ app.post('/api/test-message', async (req, res) => {
   res.json({ success: true, message: `Test message sent successfully to ${sentGroups.length} group(s)!` });
 });
 
-// 9. WhatsApp Disconnect
+// 9. WhatsApp Disconnect & Reset QR
 app.post('/api/whatsapp/disconnect', async (req, res) => {
   try {
     await whatsapp.disconnect();
     res.json({ success: true, message: 'WhatsApp session disconnected.' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/reset', async (req, res) => {
+  try {
+    await whatsapp.resetSession();
+    res.json({ success: true, whatsapp: whatsapp.getStatus() });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

@@ -145,18 +145,23 @@
             <h3 class="text-base font-bold text-white flex items-center gap-2">
               <i class="fa-brands fa-whatsapp text-emerald-400 text-lg"></i> WhatsApp Sync
             </h3>
-            <button onclick="refreshWhatsApp()" title="Refresh Status" class="text-slate-400 hover:text-white text-xs p-1.5 rounded-lg hover:bg-slate-800 transition">
-              <i class="fa-solid fa-rotate"></i>
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button onclick="resetWhatsAppQr()" title="Generate Fresh QR Code" class="text-slate-300 hover:text-emerald-400 text-[11px] font-medium px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 transition flex items-center gap-1 cursor-pointer">
+                <i class="fa-solid fa-qrcode text-[10px]"></i> New QR
+              </button>
+              <button onclick="refreshWhatsApp()" title="Refresh Status" class="text-slate-400 hover:text-white text-xs p-1.5 rounded-lg hover:bg-slate-800 transition cursor-pointer">
+                <i class="fa-solid fa-rotate"></i>
+              </button>
+            </div>
           </div>
 
           <!-- If Disconnected / Showing QR -->
           <div id="waQrBox" class="space-y-4">
             <div class="bg-white p-3 rounded-xl max-w-[200px] mx-auto shadow-md aspect-square flex items-center justify-center">
               <img id="qrImg" class="w-full h-full object-contain hidden" alt="WhatsApp QR Code" />
-              <div id="qrLoading" class="text-slate-400 text-center text-xs flex flex-col items-center gap-2">
+              <div id="qrLoading" class="text-slate-500 text-center text-xs flex flex-col items-center gap-2 px-2">
                 <i class="fa-solid fa-circle-notch fa-spin text-xl text-emerald-600"></i>
-                <span>Generating QR...</span>
+                <span id="qrLoadingText">Generating QR...</span>
               </div>
             </div>
             <div class="text-center">
@@ -700,6 +705,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=3.0"></script>
+  <script src="app.js?v=4.0"></script>
 </body>
 </html>
