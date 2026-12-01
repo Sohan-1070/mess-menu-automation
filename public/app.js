@@ -208,6 +208,17 @@ function updateWhatsAppUI(wa) {
     } else {
       updateQrCode(null);
     }
+
+    const pairingBox = document.getElementById('pairingCodeBox');
+    const pairingText = document.getElementById('pairingCodeText');
+    if (pairingBox && pairingText) {
+      if (wa.pairingCode) {
+        pairingText.innerText = wa.pairingCode;
+        pairingBox.classList.remove('hidden');
+      } else {
+        pairingBox.classList.add('hidden');
+      }
+    }
   }
 }
 
@@ -850,6 +861,36 @@ async function resetWhatsAppQr() {
     }
   } catch (err) {
     showToast('Error resetting QR: ' + err.message, 'error');
+  }
+}
+
+async function requestPairingCodeUI() {
+  const input = document.getElementById('pairingPhoneInput');
+  const rawPhone = input?.value?.trim() || '';
+  const cleanPhone = rawPhone.replace(/\D/g, '');
+  if (cleanPhone.length < 10) {
+    showToast('Enter full phone number with country code (e.g. 919876543210)', 'error');
+    return;
+  }
+
+  showToast('Requesting 8-digit WhatsApp pairing code...', 'info');
+  try {
+    const res = await fetch('/api/whatsapp/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: cleanPhone })
+    });
+    const data = await res.json();
+    if (data.success && data.code) {
+      state.waStatus = data.whatsapp || state.waStatus;
+      if (state.waStatus) state.waStatus.pairingCode = data.code;
+      updateWhatsAppUI(state.waStatus);
+      showToast(`Pairing code ready: ${data.code}`, 'success');
+    } else {
+      showToast('Pairing code error: ' + (data.error || 'Failed'), 'error');
+    }
+  } catch (err) {
+    showToast('Failed to request pairing code: ' + err.message, 'error');
   }
 }
 

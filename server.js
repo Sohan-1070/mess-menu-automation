@@ -281,6 +281,16 @@ app.post('/api/whatsapp/reset', async (req, res) => {
   }
 });
 
+app.post('/api/whatsapp/pair', async (req, res) => {
+  try {
+    const { phone } = req.body;
+    const code = await whatsapp.requestPairingCode(phone);
+    res.json({ success: true, code, whatsapp: whatsapp.getStatus() });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
 // 10. Meal Preview
 app.get('/api/preview/:meal', (req, res) => {
   try {
