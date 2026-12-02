@@ -30,6 +30,19 @@ class WhatsAppService {
     this.isInitializing = false;
     this.reconnectTimer = null;
     this.consecutive405 = 0;
+    this.connectionHistory = [];
+  }
+
+  recordHistory(event, statusCode = null, message = '') {
+    this.connectionHistory.unshift({
+      time: new Date().toISOString(),
+      event,
+      statusCode,
+      message
+    });
+    if (this.connectionHistory.length > 15) {
+      this.connectionHistory = this.connectionHistory.slice(0, 15);
+    }
   }
 
   onEvent(callback) {
@@ -153,6 +166,9 @@ class WhatsAppService {
         auth: authConfig,
         browser: browserSignature,
         syncFullHistory: false,
+        markOnlineOnConnect: false,
+        keepAliveIntervalMs: 25000,
+        retryRequestDelayMs: 2000,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000
       });
@@ -191,7 +207,9 @@ class WhatsAppService {
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMsg = lastDisconnect?.error?.message || '';
-          console.log(`[WhatsApp] Connection closed (code=${statusCode || 'unknown'}): ${errMsg}`);
+          const isRegistered = Boolean(sock.authState?.creds?.registered);
+          console.log(`[WhatsApp] Connection closed (code=${statusCode || 'unknown'}, registered=${isRegistered}): ${errMsg}`);
+          this.recordHistory('close', statusCode, `${errMsg} (registered=${isRegistered})`);
 
           this.qrDataUrl = null;
           this.rawQr = null;
@@ -221,12 +239,11 @@ class WhatsAppService {
             this.scheduleReconnect(1500);
           } else if (statusCode === 405 || statusCode === DisconnectReason.badSession) {
             this.consecutive405++;
-            const isRegistered = Boolean(sock.authState?.creds?.registered);
-            const delayMs = Math.min(20000, 2000 * Math.pow(2, Math.max(0, this.consecutive405 - 1)));
+            const delayMs = Math.min(30000, 2000 * Math.pow(2, Math.max(0, this.consecutive405 - 1)));
 
-            // Only wipe auth files if NOT yet paired, OR if 5+ consecutive retries failed
-            if (!isRegistered || this.consecutive405 >= 5) {
-              console.log(`[WhatsApp] Clearing session files due to code ${statusCode} (attempt ${this.consecutive405}, registered=${isRegistered}) and retrying in ${delayMs}ms...`);
+            // Only wipe auth files if NOT yet paired; NEVER wipe an already-registered login on transient 405/500
+            if (!isRegistered) {
+              console.log(`[WhatsApp] Clearing unpaired auth files due to code ${statusCode} (attempt ${this.consecutive405}) and retrying in ${delayMs}ms...`);
               this.clearAuthFiles();
               this.pairingCode = null;
               this.statusMessage = `Resetting session (code ${statusCode}), retrying...`;
@@ -242,7 +259,7 @@ class WhatsAppService {
           } else {
             this.consecutive405 = 0;
             this.status = 'disconnected';
-            this.statusMessage = 'Refreshing QR code...';
+            this.statusMessage = isRegistered ? 'Reconnecting to WhatsApp...' : 'Refreshing QR code...';
             this.lastError = statusCode ? `Disconnected (code ${statusCode})` : null;
             this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
             this.scheduleReconnect(3000);
@@ -261,6 +278,7 @@ class WhatsAppService {
           const name = sock.user?.name || phone;
 
           this.userInfo = { id: userJid, phone, name };
+          this.recordHistory('open', 200, `Connected as ${phone}`);
           console.log(`WhatsApp connected successfully as: ${name} (${phone})`);
 
           // Fetch groups
@@ -414,6 +432,19 @@ class WhatsAppService {
     }
   }
 
+  async waitUntilConnected(timeoutMs = 30000) {
+    if (this.status === 'connected') return true;
+    if (this.status === 'qr_ready') return false;
+
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (this.status === 'connected') return true;
+      if (this.status === 'qr_ready') return false;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    return this.status === 'connected';
+  }
+
   getStatus() {
     return {
       status: this.status,
@@ -423,7 +454,8 @@ class WhatsAppService {
       qrDataUrl: this.qrDataUrl,
       pairingCode: this.pairingCode,
       userInfo: this.userInfo,
-      groupsCount: this.groups.length
+      groupsCount: this.groups.length,
+      connectionHistory: this.connectionHistory
     };
   }
 }

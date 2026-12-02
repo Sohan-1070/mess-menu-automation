@@ -180,6 +180,11 @@ class SchedulerService {
       throw new Error(err);
     }
 
+    // If a scheduled alert fires during a brief WebSocket reconnect, wait up to 30s for connection
+    if (!isManual && whatsapp.status !== 'connected') {
+      await whatsapp.waitUntilConnected(30000);
+    }
+
     const { message, mealTitle } = this.formatMealMessage(mealKey);
     const results = [];
     const logs = [];
