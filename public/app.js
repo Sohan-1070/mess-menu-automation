@@ -6,7 +6,8 @@ let state = {
   logs: [],
   groups: [],
   waStatus: null,
-  activePreviewMeal: 'lunch'
+  activePreviewMeal: 'lunch',
+  menuView: 'monthly' // 'monthly' | 'weekly'
 };
 
 const daysOfWeek = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -578,9 +579,126 @@ function startCountdownTimer() {
 }
 
 // --- Menu Table Rendering & Editing ---
+function switchMenuView(view) {
+  state.menuView = view;
+  renderMenuTable();
+}
+
+function renderMessVariantBar() {
+  const bar = document.getElementById('messVariantBar');
+  if (!bar) return;
+  const variants = state.menu?.variants || {};
+  const keys = Object.keys(variants);
+  if (keys.length <= 1) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+
+  bar.classList.remove('hidden');
+  const active = state.menu?.activeVariant || keys[0];
+  bar.innerHTML = keys.map(k => {
+    const isActive = k === active;
+    const cls = isActive
+      ? 'bg-sky-600 text-white'
+      : 'text-slate-400 hover:text-white';
+    return `<button type="button" onclick="switchMessVariant('${k.replace(/'/g, "\\'")}')" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer">${k}</button>`
+      .replace('class="px-2.5', `class="${cls} px-2.5`);
+  }).join('');
+}
+
+async function switchMessVariant(variantName) {
+  try {
+    const res = await fetch('/api/menu/variant', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ variant: variantName })
+    });
+    const data = await res.json();
+    if (data.success && data.menu) {
+      state.menu = data.menu;
+      renderMenuTable();
+      updateTodayMealPreviews();
+      loadMealPreview(state.activePreviewMeal);
+      showToast(`Switched active menu to "${variantName}"!`, 'success');
+    } else {
+      showToast('Could not switch mess variant: ' + (data.error || 'Error'), 'error');
+    }
+  } catch (err) {
+    showToast('Failed to switch variant: ' + err.message, 'error');
+  }
+}
+
 function renderMenuTable() {
   const tbody = document.getElementById('menuTableBody');
+  if (!tbody) return;
   tbody.innerHTML = '';
+
+  renderMessVariantBar();
+
+  const specialDates = state.menu?.specialDates || {};
+  const dateKeys = Object.keys(specialDates).sort();
+  const countBadge = document.getElementById('datedCountBadge');
+  if (countBadge) countBadge.innerText = dateKeys.length;
+
+  // Fallback to weekly if no dated entries exist yet
+  const effectiveView = (state.menuView === 'monthly' && dateKeys.length > 0) ? 'monthly' : 'weekly';
+
+  const btnMonthly = document.getElementById('viewBtn-monthly');
+  const btnWeekly = document.getElementById('viewBtn-weekly');
+  const headerLabel = document.getElementById('menuTableDayHeader');
+  if (btnMonthly && btnWeekly) {
+    if (effectiveView === 'monthly') {
+      btnMonthly.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white transition cursor-pointer';
+      btnWeekly.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white transition cursor-pointer';
+      if (headerLabel) headerLabel.innerText = 'Exact Date';
+    } else {
+      btnWeekly.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white transition cursor-pointer';
+      btnMonthly.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white transition cursor-pointer';
+      if (headerLabel) headerLabel.innerText = 'Day (Fallback)';
+    }
+  }
+
+  if (effectiveView === 'monthly') {
+    const now = new Date();
+    const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    dateKeys.forEach(iso => {
+      const meal = specialDates[iso] || { breakfast: '', lunch: '', snacks: '', dinner: '' };
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(y, m - 1, d);
+      const niceDate = dt.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+      const isToday = iso === todayIso;
+      const isPast = iso < todayIso;
+
+      const tr = document.createElement('tr');
+      tr.className = isToday
+        ? 'bg-emerald-950/30 border-l-2 border-emerald-400'
+        : (isPast ? 'opacity-65 hover:opacity-100 hover:bg-slate-800/40 transition' : 'hover:bg-slate-800/40 transition');
+
+      tr.innerHTML = `
+        <td class="py-3 px-3 align-top">
+          <div class="font-bold text-slate-100">${niceDate}</div>
+          <div class="text-[10px] font-mono text-slate-400 mt-0.5">${iso}</div>
+          ${isToday ? '<span class="inline-block mt-1 px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold uppercase">Today</span>' : ''}
+        </td>
+        <td class="py-2 px-2">
+          <textarea data-date="${iso}" data-meal="breakfast" rows="3" class="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500">${meal.breakfast || ''}</textarea>
+        </td>
+        <td class="py-2 px-2">
+          <textarea data-date="${iso}" data-meal="lunch" rows="3" class="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500">${meal.lunch || ''}</textarea>
+        </td>
+        <td class="py-2 px-2">
+          <textarea data-date="${iso}" data-meal="snacks" rows="3" class="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500">${meal.snacks || ''}</textarea>
+        </td>
+        <td class="py-2 px-2">
+          <textarea data-date="${iso}" data-meal="dinner" rows="3" class="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500">${meal.dinner || ''}</textarea>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    });
+    return;
+  }
 
   const weekly = state.menu?.weekly || {};
 
@@ -609,25 +727,36 @@ function renderMenuTable() {
 }
 
 async function saveTableMenu() {
-  const textareas = document.querySelectorAll('#menuTableBody textarea');
-  const updatedWeekly = {};
+  const datedTextareas = document.querySelectorAll('#menuTableBody textarea[data-date]');
+  const weeklyTextareas = document.querySelectorAll('#menuTableBody textarea[data-day]');
+  const currentMenu = state.menu || { weekly: {}, specialDates: {} };
 
-  daysOfWeek.forEach(day => {
-    updatedWeekly[day] = { breakfast: '', lunch: '', snacks: '', dinner: '' };
-  });
-
-  textareas.forEach(ta => {
-    const day = ta.getAttribute('data-day');
-    const meal = ta.getAttribute('data-meal');
-    if (updatedWeekly[day]) {
-      updatedWeekly[day][meal] = ta.value.trim();
-    }
-  });
+  if (datedTextareas.length > 0) {
+    currentMenu.specialDates = currentMenu.specialDates || {};
+    datedTextareas.forEach(ta => {
+      const iso = ta.getAttribute('data-date');
+      const meal = ta.getAttribute('data-meal');
+      if (!currentMenu.specialDates[iso]) {
+        currentMenu.specialDates[iso] = { breakfast: '', lunch: '', snacks: '', dinner: '' };
+      }
+      currentMenu.specialDates[iso][meal] = ta.value.trim();
+    });
+  } else if (weeklyTextareas.length > 0) {
+    const updatedWeekly = {};
+    daysOfWeek.forEach(day => {
+      updatedWeekly[day] = { breakfast: '', lunch: '', snacks: '', dinner: '' };
+    });
+    weeklyTextareas.forEach(ta => {
+      const day = ta.getAttribute('data-day');
+      const meal = ta.getAttribute('data-meal');
+      if (updatedWeekly[day]) {
+        updatedWeekly[day][meal] = ta.value.trim();
+      }
+    });
+    currentMenu.weekly = updatedWeekly;
+  }
 
   try {
-    const currentMenu = state.menu || { specialDates: {} };
-    currentMenu.weekly = updatedWeekly;
-
     const res = await fetch('/api/menu', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -639,7 +768,7 @@ async function saveTableMenu() {
       state.menu = data.menu;
       updateTodayMealPreviews();
       loadMealPreview(state.activePreviewMeal);
-      showToast('Weekly menu updated and saved!', 'success');
+      showToast('Menu schedule updated and saved!', 'success');
     }
   } catch (err) {
     showToast('Failed to save menu: ' + err.message, 'error');

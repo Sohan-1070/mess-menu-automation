@@ -52,7 +52,7 @@ class WhatsAppService {
         this.sock.ev.removeAllListeners('connection.update');
         this.sock.ev.removeAllListeners('creds.update');
         this.sock.end(undefined);
-      } catch (e) {}
+      } catch (e) { }
       this.sock = null;
     }
   }
@@ -106,7 +106,7 @@ class WhatsAppService {
           return data.version;
         }
       }
-    } catch (e) {}
+    } catch (e) { }
 
     // 4. Current fallback WA Web revision
     return [2, 3000, 1056685290];
@@ -135,9 +135,9 @@ class WhatsAppService {
 
       const authConfig = typeof makeCacheableSignalKeyStore === 'function'
         ? {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, silentLogger)
-          }
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, silentLogger)
+        }
         : state;
 
       const browserSignature = Browsers && typeof Browsers.macOS === 'function'
@@ -208,23 +208,34 @@ class WhatsAppService {
           } else if (
             statusCode === DisconnectReason.loggedOut ||
             statusCode === 401 ||
-            statusCode === 405 ||
-            statusCode === DisconnectReason.badSession
+            statusCode === 403
           ) {
-            if (statusCode === 405) {
-              this.consecutive405++;
-            } else {
-              this.consecutive405 = 0;
-            }
-            const delayMs = statusCode === 405
-              ? Math.min(20000, 2000 * Math.pow(2, Math.max(0, this.consecutive405 - 1)))
-              : 1500;
-
-            console.log(`[WhatsApp] Clearing session files due to code ${statusCode} and retrying in ${delayMs}ms...`);
+            console.log(`[WhatsApp] Session logged out (code ${statusCode}). Clearing auth files and requesting fresh QR...`);
+            this.consecutive405 = 0;
             this.clearAuthFiles();
             this.pairingCode = null;
             this.status = 'connecting';
-            this.statusMessage = `Resetting session (code ${statusCode}), retrying...`;
+            this.statusMessage = `Logged out (code ${statusCode}), generating fresh QR...`;
+            this.lastError = `Code ${statusCode}${errMsg ? ': ' + errMsg : ''}`;
+            this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
+            this.scheduleReconnect(1500);
+          } else if (statusCode === 405 || statusCode === DisconnectReason.badSession) {
+            this.consecutive405++;
+            const isRegistered = Boolean(sock.authState?.creds?.registered);
+            const delayMs = Math.min(20000, 2000 * Math.pow(2, Math.max(0, this.consecutive405 - 1)));
+
+            // Only wipe auth files if NOT yet paired, OR if 5+ consecutive retries failed
+            if (!isRegistered || this.consecutive405 >= 5) {
+              console.log(`[WhatsApp] Clearing session files due to code ${statusCode} (attempt ${this.consecutive405}, registered=${isRegistered}) and retrying in ${delayMs}ms...`);
+              this.clearAuthFiles();
+              this.pairingCode = null;
+              this.statusMessage = `Resetting session (code ${statusCode}), retrying...`;
+            } else {
+              console.log(`[WhatsApp] Transient error (code ${statusCode}) on registered session; preserving auth and retrying in ${delayMs}ms...`);
+              this.statusMessage = `Reconnecting session (code ${statusCode})...`;
+            }
+
+            this.status = 'connecting';
             this.lastError = `Code ${statusCode}${errMsg ? ': ' + errMsg : ''}`;
             this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
             this.scheduleReconnect(delayMs);
@@ -383,7 +394,7 @@ class WhatsAppService {
   async disconnect() {
     try {
       if (this.sock) {
-        await this.sock.logout().catch(() => {});
+        await this.sock.logout().catch(() => { });
       }
     } catch (e) {
       console.error('Error during logout:', e);

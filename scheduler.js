@@ -113,12 +113,9 @@ class SchedulerService {
     if (rawItems === 'Menu details not updated for today.') {
       itemLines = '• Menu details not updated for today.';
     } else {
-      // Split by newline if present, otherwise split by comma outside parentheses
-      const rawSplit = rawItems.includes('\n')
-        ? rawItems.split(/\n+/)
-        : rawItems.split(/,(?![^(]*\))/);
-
-      const items = rawSplit
+      // Split by newline or comma outside parentheses
+      const items = rawItems
+        .split(/\n+|,(?![^(]*\))/)
         .map(item => item.trim())
         .filter(item => item.length > 0);
 

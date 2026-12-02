@@ -100,8 +100,30 @@ app.get('/api/menu', (req, res) => {
 app.post('/api/menu', (req, res) => {
   try {
     const newMenu = req.body;
+    // Sync activeVariant copy if variants exist
+    if (newMenu.variants && newMenu.activeVariant && newMenu.variants[newMenu.activeVariant]) {
+      newMenu.variants[newMenu.activeVariant].weekly = newMenu.weekly || {};
+      newMenu.variants[newMenu.activeVariant].specialDates = newMenu.specialDates || {};
+    }
     fs.writeFileSync(scheduler.menuFile, JSON.stringify(newMenu, null, 2), 'utf8');
     res.json({ success: true, menu: newMenu });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/menu/variant', (req, res) => {
+  try {
+    const { variant } = req.body;
+    const currentMenu = scheduler.getMenu();
+    if (!currentMenu.variants || !currentMenu.variants[variant]) {
+      return res.status(400).json({ success: false, error: `Variant "${variant}" not found.` });
+    }
+    currentMenu.activeVariant = variant;
+    currentMenu.weekly = currentMenu.variants[variant].weekly || {};
+    currentMenu.specialDates = currentMenu.variants[variant].specialDates || {};
+    fs.writeFileSync(scheduler.menuFile, JSON.stringify(currentMenu, null, 2), 'utf8');
+    res.json({ success: true, menu: currentMenu });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -139,9 +161,15 @@ app.post('/api/upload-menu', upload.single('menuFile'), async (req, res) => {
       if (weeklyData[day].dinner) currentMenu.weekly[day].dinner = weeklyData[day].dinner;
     });
 
-    // Save specialDates if extracted
+    // Replace monthly calendar dates cleanly when a full monthly schedule is uploaded
     if (parsedResult.specialDates && Object.keys(parsedResult.specialDates).length > 0) {
-      Object.assign(currentMenu.specialDates, parsedResult.specialDates);
+      currentMenu.specialDates = parsedResult.specialDates;
+    }
+
+    // Store all mess variants (e.g. Veg & Non-Veg vs Special) if parsed
+    if (parsedResult.variants && Object.keys(parsedResult.variants).length > 0) {
+      currentMenu.variants = parsedResult.variants;
+      currentMenu.activeVariant = parsedResult.activeVariant || Object.keys(parsedResult.variants)[0];
     }
 
     // Update serving times if extracted from the sheet
@@ -161,9 +189,12 @@ app.post('/api/upload-menu', upload.single('menuFile'), async (req, res) => {
     // Clean up uploaded temp file
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
 
+    const datedCount = Object.keys(currentMenu.specialDates || {}).length;
+    const msgExtra = datedCount > 0 ? ` (${datedCount} specific calendar dates mapped)` : '';
+
     res.json({
       success: true,
-      message: 'Successfully imported menu for ' + validCount + ' days from "' + originalName + '"!',
+      message: `Successfully imported menu for ${validCount} days${msgExtra} from "${originalName}"!`,
       menu: currentMenu
     });
   } catch (err) {

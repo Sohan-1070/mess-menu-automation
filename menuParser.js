@@ -28,45 +28,135 @@ const monthsList = [
   'july', 'august', 'september', 'october', 'november', 'december'
 ];
 
+function getIstNow() {
+  const nowStr = new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' });
+  return new Date(nowStr);
+}
+
+/**
+ * Filters a dish line like "Onion Dosa (15), Masala Dosa (1, 29) - 2 Pcs Std Size"
+ * for a specific date number (e.g. 1, 15, or 29) within blockDates ([1, 15, 29]).
+ */
+function filterCellForDate(cellText, targetDateNum, blockDates) {
+  if (!cellText) return '';
+  if (!targetDateNum || !Array.isArray(blockDates) || blockDates.length <= 1) {
+    return cellText.trim();
+  }
+
+  // Split by comma outside parentheses
+  const segments = cellText
+    .split(/,(?![^(]*\))/)
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  // Extract pure-numeric parenthetical date tags (e.g. "(15)", "(1, 29)", "(2, 30)")
+  // Ignore parens with letters like "(200 ml)", "(8 Pcs)", "(Non-Veg)", "(1 small cup)"
+  const parsedSegments = segments.map(seg => {
+    const pureNumMatches = [...seg.matchAll(/\(([0-9,\s&]+)\)/g)];
+    const dates = [];
+    for (const m of pureNumMatches) {
+      const nums = m[1].match(/\d{1,2}/g) || [];
+      for (const n of nums) {
+        const val = parseInt(n, 10);
+        if (val >= 1 && val <= 31) dates.push(val);
+      }
+    }
+    return { seg, dates };
+  });
+
+  // Only treat pure-numeric parens as date selectors if at least one segment's numbers match blockDates
+  const hasRelevantDateTag = parsedSegments.some(ps =>
+    ps.dates.some(d => blockDates.includes(d))
+  );
+
+  if (!hasRelevantDateTag) {
+    return cellText.trim();
+  }
+
+  const kept = [];
+  for (const ps of parsedSegments) {
+    if (ps.dates.length === 0) {
+      // No date restriction on this item; always keep
+      kept.push(ps.seg);
+    } else if (ps.dates.includes(targetDateNum)) {
+      // Applies to this specific date! Strip the date tag "(1, 29)" cleanly
+      const cleaned = ps.seg
+        .replace(/\s*\([0-9,\s&]+\)/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/\s+-\s+/, ' - ')
+        .trim();
+      if (cleaned) kept.push(cleaned);
+    }
+  }
+
+  return kept.join(', ');
+}
+
 function parseSpreadsheet(filePath) {
   const workbook = xlsx.readFile(filePath);
-  
+
   if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
     throw new Error('Spreadsheet has no sheets!');
   }
 
-  // Iterate over all sheets in the workbook to find the menu
+  const variants = {};
+  let firstValidKey = null;
+
   for (const sheetName of workbook.SheetNames) {
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
 
-    // Convert sheet to a 2D raw array of cells
     const grid = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: '' });
     if (!grid || grid.length === 0) continue;
 
-    // Try Orientation B first: Meals across Columns (Breakfast, Lunch, Snacks, Dinner), Days down Rows
-    // (This is the most common college format, including VIT-AP)
-    const resultB = parseDaysAsRows(grid, filePath);
-    if (resultB && countValidDays(resultB) >= 3) {
-      console.log(`[Parser] Parsed menu from sheet "${sheetName}" using Days-as-Rows orientation.`);
-      return resultB;
+    // Orientation B: Meals across Columns, Days down Rows (handles stacked sections too!)
+    const sections = parseDaysAsRowsSections(grid, filePath, sheetName);
+    if (sections && sections.length > 0) {
+      for (const sec of sections) {
+        if (countValidDays(sec.weekly) >= 3) {
+          variants[sec.label] = {
+            weekly: sec.weekly,
+            specialDates: sec.specialDates,
+            _servingTimes: sec._servingTimes
+          };
+          if (!firstValidKey) firstValidKey = sec.label;
+          console.log(`[Parser] Parsed "${sec.label}" from sheet "${sheetName}" (${Object.keys(sec.specialDates).length} dated entries).`);
+        }
+      }
+      continue;
     }
 
-    // Try Orientation A: Days across Columns, Meals down Rows
+    // Fallback Orientation A: Days across Columns, Meals down Rows
     const resultA = parseDaysAsColumns(grid);
     if (resultA && countValidDays(resultA) >= 3) {
-      console.log(`[Parser] Parsed menu from sheet "${sheetName}" using Days-as-Columns orientation.`);
-      return resultA;
+      const label = sheetName || 'Mess Menu';
+      variants[label] = resultA;
+      if (!firstValidKey) firstValidKey = label;
+      console.log(`[Parser] Parsed "${label}" from sheet "${sheetName}" using Days-as-Columns orientation.`);
     }
   }
 
-  throw new Error('Could not identify mess schedule structure in the spreadsheet. Please ensure the file contains days (Monday - Sunday) and meals (Breakfast, Lunch, Snacks, Dinner).');
+  if (!firstValidKey) {
+    throw new Error('Could not identify mess schedule structure in the spreadsheet. Please ensure the file contains days (Monday - Sunday) and meals (Breakfast, Lunch, Snacks, Dinner).');
+  }
+
+  // Prefer "Veg & Non-Veg" as default active variant if present
+  const preferredKey = Object.keys(variants).find(k => /veg\s*&\s*non/i.test(k)) || firstValidKey;
+  const primary = variants[preferredKey];
+
+  return {
+    weekly: primary.weekly,
+    specialDates: primary.specialDates || {},
+    variants,
+    activeVariant: preferredKey,
+    _servingTimes: primary._servingTimes || {}
+  };
 }
 
 // Orientation A: Days in column headers (MONDAY | TUESDAY | WEDNESDAY ...), Meals down Rows
 function parseDaysAsColumns(grid) {
   let dayRowIdx = -1;
-  const dayColMap = {}; // { colIndex: 'Monday', ... }
+  const dayColMap = {};
 
   for (let r = 0; r < Math.min(grid.length, 15); r++) {
     const row = grid[r] || [];
@@ -99,8 +189,6 @@ function parseDaysAsColumns(grid) {
 
   for (let r = dayRowIdx + 1; r < grid.length; r++) {
     const row = grid[r] || [];
-    
-    // Look at first 4 columns of this row to detect meal type
     const rowHeader = row.slice(0, 4).map(c => String(c || '').toLowerCase().trim()).join(' ');
 
     if (rowHeader.includes('break') || rowHeader.includes('bfast') || rowHeader.includes('morning') || rowHeader.includes('tiffin')) {
@@ -113,7 +201,6 @@ function parseDaysAsColumns(grid) {
       currentMealKey = 'dinner';
     }
 
-    // Check if any of the header cells have a timing range
     if (currentMealKey) {
       for (let c = 0; c < Math.min(row.length, 4); c++) {
         const cellStr = String(row[c] || '').trim();
@@ -122,14 +209,12 @@ function parseDaysAsColumns(grid) {
           break;
         }
       }
-    }
 
-    if (currentMealKey) {
       Object.keys(dayColMap).forEach(colIdx => {
         const day = dayColMap[colIdx];
         const cellVal = String(row[colIdx] || '').trim().replace(/\r\n/g, ', ').replace(/\n/g, ', ');
         if (cellVal && cellVal.length > 1 && cellVal !== 'null' && cellVal !== 'undefined' && cellVal !== '-' && cellVal !== '--') {
-          weekly[day][currentMealKey] = weekly[day][currentMealKey] 
+          weekly[day][currentMealKey] = weekly[day][currentMealKey]
             ? `${weekly[day][currentMealKey]}, ${cellVal}`
             : cellVal;
         }
@@ -144,58 +229,47 @@ function parseDaysAsColumns(grid) {
   };
 }
 
-// Orientation B: Meals across Columns (Breakfast, Lunch, Snacks, Dinner), Days down Rows
-// Supports multi-row day blocks (e.g. VIT-AP layout where dishes span multiple rows under a single day)
-function parseDaysAsRows(grid, filePath = '') {
-  let mealRowIdx = -1;
-  const mealColMap = {}; // { colIndex: 'breakfast'|'lunch'|'snacks'|'dinner' }
+function detectMealHeaderRow(row) {
+  let matchCount = 0;
+  const map = {};
+  (row || []).forEach((cell, c) => {
+    const val = String(cell || '').trim().toLowerCase();
+    if (val.includes('break') || val.includes('bfast') || val.includes('morning') || val.includes('tiffin')) {
+      map[c] = 'breakfast';
+      matchCount++;
+    } else if (val.includes('lunch') || val.includes('afternoon')) {
+      map[c] = 'lunch';
+      matchCount++;
+    } else if (val.includes('snack') || val.includes('tea') || val.includes('hi-tea') || val.includes('refreshment')) {
+      map[c] = 'snacks';
+      matchCount++;
+    } else if (val.includes('dinner') || val.includes('night') || val.includes('supper')) {
+      map[c] = 'dinner';
+      matchCount++;
+    }
+  });
+  return matchCount >= 2 ? map : null;
+}
 
-  for (let r = 0; r < Math.min(grid.length, 15); r++) {
-    const row = grid[r] || [];
-    let matchCount = 0;
-    const tempMap = {};
+function detectSectionLabel(titleRowsText, sheetName) {
+  const txt = `${titleRowsText} ${sheetName}`.toLowerCase();
+  if (txt.includes('special')) return 'Special';
+  if (txt.includes('veg & non-veg') || txt.includes('veg and non-veg') || txt.includes('non-veg')) return 'Veg & Non-Veg';
+  if (txt.includes('veg mess')) return 'Veg';
+  return sheetName || 'Mess Menu';
+}
 
-    row.forEach((cell, c) => {
-      const val = String(cell || '').trim().toLowerCase();
-      if (val.includes('break') || val.includes('bfast') || val.includes('morning') || val.includes('tiffin')) {
-        tempMap[c] = 'breakfast';
-        matchCount++;
-      } else if (val.includes('lunch') || val.includes('afternoon')) {
-        tempMap[c] = 'lunch';
-        matchCount++;
-      } else if (val.includes('snack') || val.includes('tea') || val.includes('hi-tea') || val.includes('refreshment')) {
-        tempMap[c] = 'snacks';
-        matchCount++;
-      } else if (val.includes('dinner') || val.includes('night') || val.includes('supper')) {
-        tempMap[c] = 'dinner';
-        matchCount++;
-      }
-    });
-
-    if (matchCount >= 2) {
-      mealRowIdx = r;
-      Object.assign(mealColMap, tempMap);
-      break;
+// Orientation B: Supports multiple stacked sections (e.g. CSV with Veg & Non-Veg + Special) and stops at Instructions
+function parseDaysAsRowsSections(grid, filePath = '', sheetName = '') {
+  const headerPositions = [];
+  for (let r = 0; r < grid.length; r++) {
+    const mealColMap = detectMealHeaderRow(grid[r]);
+    if (mealColMap) {
+      headerPositions.push({ rowIdx: r, mealColMap });
     }
   }
 
-  if (mealRowIdx === -1) return null;
-
-  // Detect Month and Year from header/title rows or filename
-  let detectedMonth = new Date().getMonth();
-  let detectedYear = new Date().getFullYear();
-
-  const searchStr = (grid.slice(0, 10).map(row => (row || []).join(' ')).join(' ') + ' ' + filePath).toLowerCase();
-  for (let m = 0; m < monthsList.length; m++) {
-    if (searchStr.includes(monthsList[m])) {
-      detectedMonth = m;
-      break;
-    }
-  }
-  const yearMatch = searchStr.match(/202[4-9]/);
-  if (yearMatch) {
-    detectedYear = parseInt(yearMatch[0], 10);
-  }
+  if (headerPositions.length === 0) return null;
 
   function parseDay(str) {
     const m = String(str || '').toLowerCase().match(/\b(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/);
@@ -214,89 +288,134 @@ function parseDaysAsRows(grid, filePath = '') {
     return res;
   }
 
-  const blocks = [];
-  let currentBlock = null;
+  const istNow = getIstNow();
+  const sections = [];
 
-  for (let r = mealRowIdx + 1; r < grid.length; r++) {
-    const row = grid[r] || [];
-    
-    // Check first 2 columns for a Day keyword
-    let dayFound = null;
-    let dayCellVal = '';
-    for (let c = 0; c < Math.min(row.length, 2); c++) {
-      const d = parseDay(row[c]);
-      if (d) {
-        dayFound = d;
-        dayCellVal = row[c];
+  for (let sIdx = 0; sIdx < headerPositions.length; sIdx++) {
+    const { rowIdx: mealRowIdx, mealColMap } = headerPositions[sIdx];
+    const nextHeaderRowIdx = sIdx + 1 < headerPositions.length ? headerPositions[sIdx + 1].rowIdx : grid.length;
+
+    // Inspect up to 4 rows above this header for month, year, and variant title
+    const contextRows = grid.slice(Math.max(0, mealRowIdx - 4), mealRowIdx);
+    const contextText = contextRows.map(r => (r || []).join(' ')).join(' ');
+    const searchStr = `${contextText} ${filePath}`.toLowerCase();
+
+    let detectedMonth = istNow.getMonth();
+    let detectedYear = istNow.getFullYear();
+    for (let m = 0; m < monthsList.length; m++) {
+      if (searchStr.includes(monthsList[m])) {
+        detectedMonth = m;
         break;
       }
     }
-
-    if (dayFound) {
-      if (currentBlock) blocks.push(currentBlock);
-      currentBlock = {
-        day: dayFound,
-        dates: parseDates(dayCellVal),
-        meals: { breakfast: [], lunch: [], snacks: [], dinner: [] }
-      };
+    const yearMatch = searchStr.match(/202[4-9]/);
+    if (yearMatch) {
+      detectedYear = parseInt(yearMatch[0], 10);
     }
 
-    if (currentBlock) {
-      for (const [colIdx, mealKey] of Object.entries(mealColMap)) {
-        const val = String(row[colIdx] || '').trim();
-        if (val && val !== 'null' && val !== 'undefined' && val !== '-' && val !== '--') {
-          // Check if row has serving times
-          if (/\d{1,2}[:.]\d{2}\s*(?:am|pm)?\s*[-–—to]+\s*\d{1,2}[:.]\d{2}\s*(?:am|pm)?/i.test(val)) {
-            currentBlock._servingTimes = currentBlock._servingTimes || {};
-            currentBlock._servingTimes[mealKey] = val;
-          } else {
-            currentBlock.meals[mealKey].push(val);
+    const label = detectSectionLabel(contextText, sheetName);
+
+    const blocks = [];
+    let currentBlock = null;
+
+    for (let r = mealRowIdx + 1; r < nextHeaderRowIdx; r++) {
+      const row = grid[r] || [];
+      const rowJoined = row.slice(0, 3).map(c => String(c || '').trim()).join(' ').toLowerCase();
+
+      // Stop current block immediately if we hit Service Instructions or a new section title
+      if (
+        rowJoined.includes('mess service instructions') ||
+        rowJoined.includes('service instructions') ||
+        rowJoined.includes('mess menu for the month') ||
+        /^instructions\b/.test(rowJoined)
+      ) {
+        if (currentBlock) {
+          blocks.push(currentBlock);
+          currentBlock = null;
+        }
+        break;
+      }
+
+      // Check first 2 columns for a Day keyword
+      let dayFound = null;
+      let dayCellVal = '';
+      for (let c = 0; c < Math.min(row.length, 2); c++) {
+        const d = parseDay(row[c]);
+        if (d) {
+          dayFound = d;
+          dayCellVal = row[c];
+          break;
+        }
+      }
+
+      if (dayFound) {
+        if (currentBlock) blocks.push(currentBlock);
+        currentBlock = {
+          day: dayFound,
+          dates: parseDates(dayCellVal),
+          meals: { breakfast: [], lunch: [], snacks: [], dinner: [] }
+        };
+      }
+
+      if (currentBlock) {
+        for (const [colIdx, mealKey] of Object.entries(mealColMap)) {
+          const val = String(row[colIdx] || '').trim();
+          if (val && val !== 'null' && val !== 'undefined' && val !== '-' && val !== '--') {
+            if (/\d{1,2}[:.]\d{2}\s*(?:am|pm)?\s*[-–—to]+\s*\d{1,2}[:.]\d{2}\s*(?:am|pm)?/i.test(val)) {
+              currentBlock._servingTimes = currentBlock._servingTimes || {};
+              currentBlock._servingTimes[mealKey] = val;
+            } else {
+              currentBlock.meals[mealKey].push(val);
+            }
           }
         }
       }
     }
-  }
-  if (currentBlock) blocks.push(currentBlock);
+    if (currentBlock) blocks.push(currentBlock);
 
-  if (blocks.length === 0) return null;
+    if (blocks.length === 0) continue;
 
-  const weekly = initEmptyWeekly();
-  const specialDates = {};
-  const _servingTimes = {};
-  const todayDateNum = new Date().getDate();
+    const weekly = initEmptyWeekly();
+    const specialDates = {};
+    const _servingTimes = {};
+    const todayDateNum = istNow.getDate();
 
-  blocks.forEach(b => {
-    const bMeals = {
-      breakfast: b.meals.breakfast.join(', '),
-      lunch: b.meals.lunch.join(', '),
-      snacks: b.meals.snacks.join(', '),
-      dinner: b.meals.dinner.join(', ')
-    };
+    blocks.forEach(b => {
+      if (b._servingTimes) {
+        Object.assign(_servingTimes, b._servingTimes);
+      }
 
-    if (b._servingTimes) {
-      Object.assign(_servingTimes, b._servingTimes);
-    }
+      // Helper to build resolved meal strings for a specific dateNum (or unfiltered if null)
+      const buildMealsForDate = (targetDateNum) => ({
+        breakfast: b.meals.breakfast.map(item => filterCellForDate(item, targetDateNum, b.dates)).filter(Boolean).join(', '),
+        lunch: b.meals.lunch.map(item => filterCellForDate(item, targetDateNum, b.dates)).filter(Boolean).join(', '),
+        snacks: b.meals.snacks.map(item => filterCellForDate(item, targetDateNum, b.dates)).filter(Boolean).join(', '),
+        dinner: b.meals.dinner.map(item => filterCellForDate(item, targetDateNum, b.dates)).filter(Boolean).join(', ')
+      });
 
-    // Map each date to specialDates
-    b.dates.forEach(d => {
-      const mm = String(detectedMonth + 1).padStart(2, '0');
-      const dd = String(d).padStart(2, '0');
-      const iso = `${detectedYear}-${mm}-${dd}`;
-      specialDates[iso] = bMeals;
+      // Map each exact calendar date (e.g. 2026-12-01, 2026-12-15, 2026-12-29)
+      b.dates.forEach(d => {
+        const mm = String(detectedMonth + 1).padStart(2, '0');
+        const dd = String(d).padStart(2, '0');
+        const iso = `${detectedYear}-${mm}-${dd}`;
+        specialDates[iso] = buildMealsForDate(d);
+      });
+
+      // Populate weekly fallback using today's date if inside this block, else first block for that weekday
+      if (b.dates.includes(todayDateNum) || !weekly[b.day].lunch) {
+        weekly[b.day] = buildMealsForDate(b.dates.includes(todayDateNum) ? todayDateNum : (b.dates[0] || null));
+      }
     });
 
-    // Populate weekly:
-    // If block's dates include today, or if weekly[b.day] doesn't have dishes yet, set it!
-    if (b.dates.includes(todayDateNum) || !weekly[b.day].lunch) {
-      weekly[b.day] = bMeals;
-    }
-  });
+    sections.push({
+      label,
+      weekly,
+      specialDates,
+      _servingTimes
+    });
+  }
 
-  return {
-    weekly,
-    specialDates,
-    _servingTimes
-  };
+  return sections.length > 0 ? sections : null;
 }
 
 function initEmptyWeekly() {
@@ -344,5 +463,6 @@ async function parseAnyMenuFile(filePath, originalFilename) {
 
 module.exports = {
   parseAnyMenuFile,
-  countValidDays
+  countValidDays,
+  filterCellForDate
 };
