@@ -45,9 +45,20 @@ function broadcast(type, payload) {
   });
 }
 
-// WhatsApp Event Forwarding to WebSocket
+// WhatsApp Event Forwarding to WebSocket & Persistent Session Audit Log
 whatsapp.onEvent((type, data) => {
   broadcast(`wa_${type}`, data);
+  if (type === 'session_lost') {
+    const log = scheduler.addLog({
+      meal: 'system',
+      mealTitle: 'WhatsApp Session',
+      groupName: 'System',
+      status: 'failed',
+      error: `Session disconnected (code ${data.statusCode}): ${data.detail}`,
+      type: 'system'
+    });
+    broadcast('new_log', log);
+  }
 });
 
 wss.on('connection', (ws) => {

@@ -1104,9 +1104,11 @@ function renderLogs() {
       ? `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">Delivered</span>`
       : `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/30">Failed</span>`;
 
-    const typePill = log.type === 'manual'
-      ? `<span class="text-slate-400 text-[10px]">Manual</span>`
-      : `<span class="text-emerald-400 text-[10px]">Auto Cron</span>`;
+    const typePill = log.type === 'system'
+      ? `<span class="text-amber-400 text-[10px] font-semibold">System</span>`
+      : (log.type === 'manual'
+        ? `<span class="text-slate-400 text-[10px]">Manual</span>`
+        : `<span class="text-emerald-400 text-[10px]">Auto Cron</span>`);
 
     return `
       <tr class="hover:bg-slate-800/40 transition">

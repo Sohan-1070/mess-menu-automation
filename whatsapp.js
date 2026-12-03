@@ -30,18 +30,27 @@ class WhatsAppService {
     this.isInitializing = false;
     this.reconnectTimer = null;
     this.consecutive405 = 0;
+    this.consecutive403 = 0;
     this.connectionHistory = [];
+    this.sentMessages = new Map();
   }
 
   recordHistory(event, statusCode = null, message = '') {
+    // Avoid flooding history with repetitive unscanned QR timeouts so real disconnect causes stay visible
+    const isQrTimeout = statusCode === 408 && String(message).includes('QR refs attempts ended');
+    if (isQrTimeout && this.connectionHistory.length > 0 && this.connectionHistory[0].statusCode === 408 && String(this.connectionHistory[0].message).includes('QR refs')) {
+      this.connectionHistory[0].time = new Date().toISOString();
+      this.connectionHistory[0].count = (this.connectionHistory[0].count || 1) + 1;
+      return;
+    }
     this.connectionHistory.unshift({
       time: new Date().toISOString(),
       event,
       statusCode,
       message
     });
-    if (this.connectionHistory.length > 15) {
-      this.connectionHistory = this.connectionHistory.slice(0, 15);
+    if (this.connectionHistory.length > 30) {
+      this.connectionHistory = this.connectionHistory.slice(0, 30);
     }
   }
 
@@ -63,7 +72,6 @@ class WhatsAppService {
     if (this.sock) {
       try {
         this.sock.ev.removeAllListeners('connection.update');
-        this.sock.ev.removeAllListeners('creds.update');
         this.sock.end(undefined);
       } catch (e) { }
       this.sock = null;
@@ -165,12 +173,19 @@ class WhatsAppService {
         printQRInTerminal: false,
         auth: authConfig,
         browser: browserSignature,
+        countryCode: 'IN',
         syncFullHistory: false,
         markOnlineOnConnect: false,
         keepAliveIntervalMs: 25000,
         retryRequestDelayMs: 2000,
         connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 60000
+        defaultQueryTimeoutMs: 60000,
+        getMessage: async (key) => {
+          if (key?.id && this.sentMessages.has(key.id)) {
+            return this.sentMessages.get(key.id);
+          }
+          return undefined;
+        }
       });
 
       this.sock = sock;
@@ -207,9 +222,11 @@ class WhatsAppService {
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMsg = lastDisconnect?.error?.message || '';
+          const errData = lastDisconnect?.error?.data ? JSON.stringify(lastDisconnect.error.data) : '';
           const isRegistered = Boolean(sock.authState?.creds?.registered);
-          console.log(`[WhatsApp] Connection closed (code=${statusCode || 'unknown'}, registered=${isRegistered}): ${errMsg}`);
-          this.recordHistory('close', statusCode, `${errMsg} (registered=${isRegistered})`);
+          const fullDetail = `${errMsg}${errData ? ' data=' + errData : ''} (registered=${isRegistered})`;
+          console.log(`[WhatsApp] Connection closed (code=${statusCode || 'unknown'}): ${fullDetail}`);
+          this.recordHistory('close', statusCode, fullDetail);
 
           this.qrDataUrl = null;
           this.rawQr = null;
@@ -218,6 +235,7 @@ class WhatsAppService {
 
           if (statusCode === DisconnectReason.restartRequired) {
             this.consecutive405 = 0;
+            this.consecutive403 = 0;
             this.status = 'connecting';
             this.statusMessage = 'Completing WhatsApp pairing...';
             this.lastError = null;
@@ -225,18 +243,40 @@ class WhatsAppService {
             this.scheduleReconnect(500);
           } else if (
             statusCode === DisconnectReason.loggedOut ||
-            statusCode === 401 ||
-            statusCode === 403
+            statusCode === 401
           ) {
-            console.log(`[WhatsApp] Session logged out (code ${statusCode}). Clearing auth files and requesting fresh QR...`);
+            console.log(`[WhatsApp] Session explicitly logged out (code ${statusCode}). Clearing auth files and requesting fresh QR...`);
             this.consecutive405 = 0;
+            this.consecutive403 = 0;
+            if (isRegistered) {
+              this.emitEvent('session_lost', { statusCode, detail: fullDetail });
+            }
             this.clearAuthFiles();
             this.pairingCode = null;
             this.status = 'connecting';
             this.statusMessage = `Logged out (code ${statusCode}), generating fresh QR...`;
-            this.lastError = `Code ${statusCode}${errMsg ? ': ' + errMsg : ''}`;
+            this.lastError = `Code ${statusCode}: ${fullDetail}`;
             this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
             this.scheduleReconnect(1500);
+          } else if (statusCode === 403) {
+            this.consecutive403++;
+            const delayMs = Math.min(30000, 3000 * this.consecutive403);
+            if (!isRegistered || this.consecutive403 >= 3) {
+              console.log(`[WhatsApp] Clearing auth files after code 403 (attempt ${this.consecutive403}, registered=${isRegistered})...`);
+              if (isRegistered) {
+                this.emitEvent('session_lost', { statusCode, detail: fullDetail });
+              }
+              this.clearAuthFiles();
+              this.pairingCode = null;
+              this.statusMessage = 'Session forbidden (403), resetting QR...';
+            } else {
+              console.log(`[WhatsApp] Transient 403 on registered session (attempt ${this.consecutive403}); preserving auth and retrying in ${delayMs}ms...`);
+              this.statusMessage = 'Reconnecting WhatsApp session (403)...';
+            }
+            this.status = 'connecting';
+            this.lastError = `Code 403: ${fullDetail}`;
+            this.emitEvent('status_change', { status: this.status, statusMessage: this.statusMessage, reason: statusCode });
+            this.scheduleReconnect(delayMs);
           } else if (statusCode === 405 || statusCode === DisconnectReason.badSession) {
             this.consecutive405++;
             const delayMs = Math.min(30000, 2000 * Math.pow(2, Math.max(0, this.consecutive405 - 1)));
@@ -258,6 +298,7 @@ class WhatsAppService {
             this.scheduleReconnect(delayMs);
           } else {
             this.consecutive405 = 0;
+            this.consecutive403 = 0;
             this.status = 'disconnected';
             this.statusMessage = isRegistered ? 'Reconnecting to WhatsApp...' : 'Refreshing QR code...';
             this.lastError = statusCode ? `Disconnected (code ${statusCode})` : null;
@@ -266,6 +307,7 @@ class WhatsAppService {
           }
         } else if (connection === 'open') {
           this.consecutive405 = 0;
+          this.consecutive403 = 0;
           this.status = 'connected';
           this.statusMessage = 'Connected';
           this.lastError = null;
@@ -374,6 +416,13 @@ class WhatsAppService {
     }
 
     const result = await this.sock.sendMessage(cleanJid, { text: messageText });
+    if (result?.key?.id && result?.message) {
+      this.sentMessages.set(result.key.id, result.message);
+      if (this.sentMessages.size > 50) {
+        const oldestKey = this.sentMessages.keys().next().value;
+        this.sentMessages.delete(oldestKey);
+      }
+    }
     return result;
   }
 
