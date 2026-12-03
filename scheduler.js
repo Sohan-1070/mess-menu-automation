@@ -162,6 +162,24 @@ class SchedulerService {
         name: settings.targetGroupName || settings.targetGroupId
       });
     }
+
+    // Fallback to environment variables so Render restarts don't lose target groups
+    if (groups.length === 0 && process.env.TARGET_GROUPS_JSON) {
+      try {
+        const envGroups = JSON.parse(process.env.TARGET_GROUPS_JSON);
+        if (Array.isArray(envGroups) && envGroups.length > 0) {
+          groups = envGroups;
+        }
+      } catch (e) {}
+    }
+
+    if (groups.length === 0 && process.env.TARGET_GROUP_ID) {
+      groups.push({
+        id: process.env.TARGET_GROUP_ID.trim(),
+        name: (process.env.TARGET_GROUP_NAME || process.env.TARGET_GROUP_ID).trim()
+      });
+    }
+
     return groups;
   }
 
