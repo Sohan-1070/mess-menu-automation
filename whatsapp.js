@@ -223,8 +223,9 @@ class WhatsAppService {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMsg = lastDisconnect?.error?.message || '';
           const errData = lastDisconnect?.error?.data ? JSON.stringify(lastDisconnect.error.data) : '';
-          const isRegistered = Boolean(sock.authState?.creds?.registered);
-          const fullDetail = `${errMsg}${errData ? ' data=' + errData : ''} (registered=${isRegistered})`;
+          // Note: Baileys QR pairing sets creds.me.id (not creds.registered), so check me.id || registered
+          const isRegistered = Boolean(sock.authState?.creds?.me?.id || sock.authState?.creds?.registered);
+          const fullDetail = `${errMsg}${errData ? ' data=' + errData : ''} (paired=${isRegistered})`;
           console.log(`[WhatsApp] Connection closed (code=${statusCode || 'unknown'}): ${fullDetail}`);
           this.recordHistory('close', statusCode, fullDetail);
 
@@ -355,7 +356,7 @@ class WhatsAppService {
       throw new Error('WhatsApp is already connected!');
     }
 
-    if (!this.sock || this.sock.authState?.creds?.registered) {
+    if (!this.sock || this.sock.authState?.creds?.me?.id || this.sock.authState?.creds?.registered) {
       await this.resetSession();
       await new Promise(r => setTimeout(r, 2500));
     }
